@@ -10,10 +10,12 @@ import argparse
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
+from tqdm import tqdm
 
 from fewshot import load_training_examples, sample_examples
 from nef import extract
@@ -33,10 +35,17 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--domain", help='e.g. "1_university". Default: all 19 domains.')
     p.add_argument("--limit", type=int, default=None, help="Cap test sentences per domain.")
+    p.add_argument("--ids", help="Comma-separated test IDs (or just numeric suffixes) to run; overrides --limit.")
     p.add_argument("--shots", type=int, default=int(os.environ.get("NEF_SHOTS", "6")))
     p.add_argument("--seed", type=int, default=42, help="Few-shot sampling seed.")
     p.add_argument("--out", default="predictions", help="Output dir for JSONL predictions.")
     p.add_argument("--ground", action="store_true", help="Ground entities via Redis.")
+    p.add_argument(
+        "--parallel",
+        type=int,
+        default=int(os.environ.get("NEF_PARALLEL", "8")),
+        help="Number of concurrent extraction workers (default 8).",
+    )
     return p.parse_args()
 
 
@@ -93,13 +102,20 @@ def main() -> int:
 
         with open(test_file) as f:
             tests = [json.loads(line) for line in f if line.strip()]
-        if args.limit:
+        if args.ids:
+            wanted = {s.strip() for s in args.ids.split(",") if s.strip()}
+            tests = [
+                t for t in tests
+                if t["id"] in wanted or t["id"].rsplit("_", 1)[-1] in wanted
+            ]
+        elif args.limit:
             tests = tests[: args.limit]
 
         out_path = out_dir / f"ont_{domain}_predictions.jsonl"
-        print(f"[{domain}] {len(tests)} sentences -> {out_path}")
-        with open(out_path, "w") as f_out:
-            for t in tests:
+        print(f"[{domain}] {len(tests)} sentences -> {out_path} (workers={args.parallel})")
+
+        def _do(t):
+            try:
                 triples = extract(
                     sentence=t["sent"],
                     ontology=ontology,
@@ -107,14 +123,32 @@ def main() -> int:
                     redis=redis,
                     ground=args.ground,
                 )
+                return t["id"], triples, None
+            except Exception as e:
+                return t["id"], [], repr(e)
+
+        results: dict[str, list] = {}
+        errors: dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=max(1, args.parallel)) as ex:
+            futures = [ex.submit(_do, t) for t in tests]
+            for fut in tqdm(as_completed(futures), total=len(futures), desc=f"[{domain}]"):
+                tid, triples, err = fut.result()
+                results[tid] = triples
+                if err:
+                    errors[tid] = err
+
+        # Write in original test-file order so output is deterministic.
+        with open(out_path, "w") as f_out:
+            for t in tests:
                 f_out.write(
                     json.dumps(
-                        {"id": t["id"], "sent": t["sent"], "triples": triples},
+                        {"id": t["id"], "sent": t["sent"], "triples": results.get(t["id"], [])},
                         ensure_ascii=False,
                     )
                     + "\n"
                 )
-                print(f"  {t['id']}: {len(triples)} triples")
+        if errors:
+            print(f"  {len(errors)} sentence(s) errored; first: {next(iter(errors.items()))}")
 
     return 0
 

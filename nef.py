@@ -14,7 +14,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional
 
-from llm import get_model, get_temperature, make_client
+from llm import get_model, get_temperature, is_local_model, make_client
 from ontology_index import Ontology
 from redis_index import RedisEntityLinking
 
@@ -25,15 +25,22 @@ SYSTEM_PROMPT = (
     "  - sub: subject entity, an underscore-joined surface form (e.g. \"AWH_Engineering_College\")\n"
     "  - rel: predicate id, MUST be one of the listed ontology predicates\n"
     "  - obj: either an entity surface form (underscore-joined) or a literal in double quotes\n"
+    "When multiple predicates could apply, choose the MOST SPECIFIC one. Prefer\n"
+    "  city / state / country / region over a generic \"location\" when the object\n"
+    "  clearly is a city/state/country. Prefer the typed predicate over a generic one.\n"
     "Return ONLY a JSON object of the form {\"triples\": [{\"sub\": \"...\", \"rel\": \"...\", \"obj\": \"...\"}]}.\n"
     "No prose, no markdown — JSON only."
 )
 
 
 def _reasoning_kwargs() -> Dict[str, Any]:
-    """Build kwargs for chat.completions.create from NEF_REASONING_EFFORT."""
+    """Build kwargs for chat.completions.create from NEF_REASONING_EFFORT.
+
+    Only applied for local models (where Ollama maps it to its `think` flag).
+    Sending it to remote OpenRouter providers like gpt-4o would error.
+    """
     effort = os.environ.get("NEF_REASONING_EFFORT", "").strip()
-    if not effort:
+    if not effort or not is_local_model():
         return {}
     return {"reasoning_effort": effort}
 
@@ -101,6 +108,64 @@ DISAMBIG_SYSTEM_PROMPT = (
 )
 
 
+REFORMULATE_SYSTEM_PROMPT = (
+    "You are an entity-correction assistant.\n"
+    "Each input surface form failed to match any DBpedia entity. Re-read the\n"
+    "original sentence and propose a corrected, underscore-joined surface form\n"
+    "that is more likely to be a real DBpedia entity. Typical corrections:\n"
+    "  - drop prepositional qualifiers (e.g. \"X_at_Y\" -> \"X\")\n"
+    "  - drop honorifics or titles (\"Dr._J._Smith\" -> \"J._Smith\")\n"
+    "  - fix obvious capitalization or spelling\n"
+    "If no correction seems plausible, return the original form unchanged.\n"
+    "Return ONLY JSON: {\"<original>\": \"<corrected>\"}. No prose, no markdown."
+)
+
+
+def reformulate_failed_surfaces(
+    sentence: str,
+    failed: Dict[str, List[str]],
+) -> Dict[str, str]:
+    """Ask the LLM to propose corrected surface forms for ones Redis couldn't match.
+
+    `failed` maps original surface form -> list of role descriptions
+    (e.g. ["sub of academicStaffSize"]). Returns sf -> proposed correction
+    (may equal the original if the model declined).
+    """
+    if not failed:
+        return {}
+    lines = [f"Sentence: {sentence}", ""]
+    lines.append("Failed surface forms (with their role in the extracted triples):")
+    for sf, roles in failed.items():
+        lines.append(f'- "{sf}"  ({"; ".join(roles)})')
+    lines.append("")
+    lines.append('Return JSON: {"<original>": "<corrected underscore-joined form>"}')
+
+    client = make_client()
+    resp = client.chat.completions.create(
+        model=get_model(),
+        temperature=get_temperature(),
+        messages=[
+            {"role": "system", "content": REFORMULATE_SYSTEM_PROMPT},
+            {"role": "user", "content": "\n".join(lines)},
+        ],
+        **_reasoning_kwargs(),
+    )
+    raw = resp.choices[0].message.content or ""
+    try:
+        parsed = parse_json_response(raw)
+    except json.JSONDecodeError:
+        parsed = {}
+
+    out: Dict[str, str] = {}
+    for sf in failed:
+        v = parsed.get(sf) if isinstance(parsed, dict) else None
+        if isinstance(v, str) and v.strip():
+            out[sf] = v.strip()
+        else:
+            out[sf] = sf
+    return out
+
+
 def disambiguate_entities(
     sentence: str,
     candidates: Dict[str, List[str]],
@@ -166,27 +231,51 @@ def ground_triples(
 ) -> List[Dict[str, Any]]:
     """Ground entity-typed sub/obj via Redis candidates + LLM disambiguation.
 
-    The LLM's original surface form is always included as a candidate, so the
-    LLM can vote against a wrong Redis hit. Triples whose entities have no
-    candidates at all keep the LLM's original output (lenient default).
+    Per Text2KGBench convention: an entity-typed object whose surface form has
+    no Redis hit (i.e. no DBpedia entity) is emitted as a quoted string literal
+    with spaces, not an underscored entity name. Subjects always remain entities.
     """
     if not redis.available:
         return triples
 
-    surfaces: set[str] = set()
+    # Collect unique surface forms with their role contexts (for the reformulator).
+    sf_roles: Dict[str, List[str]] = {}
     for t in triples:
         rel = ontology.relation(t["rel"])
         if rel is None:
             continue
-        surfaces.add(t["sub"])
+        sf_roles.setdefault(t["sub"], []).append(f"sub of {t['rel']}")
         if not rel.is_literal:
-            surfaces.add(_strip_quotes(t["obj"]))
+            sf_roles.setdefault(_strip_quotes(t["obj"]), []).append(f"obj of {t['rel']}")
 
+    # Initial Redis lookup, one per unique surface form.
+    redis_results: Dict[str, List[str]] = {
+        sf: _redis_candidates(sf, redis, top_n) for sf in sf_roles
+    }
+
+    # Self-correction: ask the agent to reformulate any surface form Redis missed.
+    failed = {sf: roles for sf, roles in sf_roles.items() if not redis_results[sf]}
+    corrections = reformulate_failed_surfaces(sentence, failed)
+
+    # Preferred form per surface: the corrected form if it gained Redis hits, else original.
+    preferred: Dict[str, str] = {sf: sf for sf in sf_roles}
+    for orig, new_sf in corrections.items():
+        if new_sf == orig:
+            continue
+        new_hits = _redis_candidates(new_sf, redis, top_n)
+        if new_hits:
+            redis_results[orig] = new_hits
+            preferred[orig] = new_sf
+
+    # Disambiguation candidate set. When reformulation succeeded the original is
+    # known-bad (not in DBpedia), so we drop it — otherwise the LLM tends to
+    # re-pick it because the sentence's literal text matches.
     candidates: Dict[str, List[str]] = {}
-    for sf in surfaces:
-        # Always include the LLM's surface form first; dedupe while preserving order.
-        cands = list(dict.fromkeys([sf, *_redis_candidates(sf, redis, top_n)]))
-        candidates[sf] = cands
+    for sf in sf_roles:
+        if preferred[sf] != sf:
+            candidates[sf] = list(dict.fromkeys([preferred[sf], *redis_results[sf]]))
+        else:
+            candidates[sf] = list(dict.fromkeys([sf, *redis_results[sf]]))
 
     chosen = disambiguate_entities(sentence, candidates)
 
@@ -200,7 +289,11 @@ def ground_triples(
             obj = t["obj"]
         else:
             obj_sf = _strip_quotes(t["obj"])
-            obj = chosen.get(obj_sf, obj_sf)
+            if not redis_results.get(obj_sf):
+                # Entity-typed obj with no DBpedia evidence → emit as string literal.
+                obj = f'"{obj_sf.replace("_", " ")}"'
+            else:
+                obj = chosen.get(obj_sf, obj_sf)
         out.append({"sub": sub, "rel": t["rel"], "obj": obj})
     return out
 
