@@ -222,6 +222,61 @@ def disambiguate_entities(
     return chosen
 
 
+COMPLETENESS_SYSTEM_PROMPT = (
+    "You are a completeness checker for triple extraction.\n"
+    "Given the original sentence, the ontology predicates, and the triples\n"
+    "already extracted, identify ADDITIONAL triples that are clearly stated in\n"
+    "the sentence but missing from the list. Use only predicates from the\n"
+    "ontology. Be CONSERVATIVE — only add triples explicitly supported by the\n"
+    "sentence. If nothing is missing, return an empty list.\n"
+    "Return ONLY JSON: {\"missing_triples\": [{\"sub\": ..., \"rel\": ..., \"obj\": ...}]}.\n"
+    "No prose, no markdown."
+)
+
+
+def completeness_check(
+    sentence: str,
+    ontology: Ontology,
+    examples: List[Dict[str, Any]],
+    extracted: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Ask the LLM to find triples that should have been extracted but weren't."""
+    lines: List[str] = []
+    lines.append(f"# Ontology: {ontology.title}")
+    lines.append("")
+    lines.append("## Predicates (rel must be one of these)")
+    for r in ontology.relations:
+        lines.append(f"- {r.pid}  (domain={r.domain}, range={r.range})")
+    lines.append("")
+    lines.append("## Reference examples (sentence -> full triple set)")
+    for ex in examples:
+        lines.append(f"Sentence: {ex['sent']}")
+        lines.append(f"Triples : {json.dumps(ex['triples'], ensure_ascii=False)}")
+        lines.append("")
+    lines.append("## Sentence to check")
+    lines.append(f"Sentence: {sentence}")
+    lines.append(f"Already extracted: {json.dumps(extracted, ensure_ascii=False)}")
+    lines.append("")
+    lines.append('Return ONLY JSON: {"missing_triples": [...]}')
+
+    client = make_client()
+    resp = client.chat.completions.create(
+        model=get_model(),
+        temperature=get_temperature(),
+        messages=[
+            {"role": "system", "content": COMPLETENESS_SYSTEM_PROMPT},
+            {"role": "user", "content": "\n".join(lines)},
+        ],
+        **_reasoning_kwargs(),
+    )
+    raw = resp.choices[0].message.content or ""
+    try:
+        parsed = parse_json_response(raw)
+    except json.JSONDecodeError:
+        return []
+    return parsed.get("missing_triples", []) or []
+
+
 def ground_triples(
     triples: List[Dict[str, Any]],
     ontology: Ontology,
@@ -304,6 +359,7 @@ def extract(
     examples: List[Dict[str, Any]],
     redis: Optional[RedisEntityLinking] = None,
     ground: bool = False,
+    completeness: bool = False,
 ) -> List[Dict[str, Any]]:
     """Run one extraction pass on a sentence; returns a list of triples."""
     client = make_client()
@@ -324,6 +380,18 @@ def extract(
         return []
     triples = parsed.get("triples", []) or []
     triples = filter_predicates(triples, ontology)
+
+    if completeness and triples:
+        missing = completeness_check(sentence, ontology, examples, triples)
+        missing = filter_predicates(missing, ontology)
+        seen = {(t["sub"], t["rel"], t["obj"]) for t in triples}
+        for m in missing:
+            key = (m.get("sub"), m.get("rel"), m.get("obj"))
+            if None in key or key in seen:
+                continue
+            triples.append({"sub": m["sub"], "rel": m["rel"], "obj": m["obj"]})
+            seen.add(key)
+
     if ground and redis is not None:
         top_n = int(os.environ.get("NEF_GROUND_CANDIDATES", "5"))
         triples = ground_triples(triples, ontology, redis, sentence, top_n=top_n)

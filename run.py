@@ -41,6 +41,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out", default="predictions", help="Output dir for JSONL predictions.")
     p.add_argument("--ground", action="store_true", help="Ground entities via Redis.")
     p.add_argument(
+        "--completeness",
+        action="store_true",
+        default=os.environ.get("NEF_COMPLETENESS_CHECK", "").lower() in ("1", "true", "yes"),
+        help="Run a second LLM pass to find triples missed by the first extraction.",
+    )
+    p.add_argument(
         "--parallel",
         type=int,
         default=int(os.environ.get("NEF_PARALLEL", "8")),
@@ -55,8 +61,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--mmr-lambda",
         type=float,
-        default=float(os.environ.get("NEF_MMR_LAMBDA", "1.0")),
-        help="MMR diversity blend for BM25 retrieval. 1.0 = pure relevance, 0.5 = balanced.",
+        default=float(os.environ.get("NEF_MMR_LAMBDA", "0.5")),
+        help="MMR diversity blend for BM25 retrieval. 1.0 = pure relevance, 0.5 = balanced (default).",
     )
     return p.parse_args()
 
@@ -138,6 +144,7 @@ def main() -> int:
                     examples=pick_examples(t["sent"]),
                     redis=redis,
                     ground=args.ground,
+                    completeness=args.completeness,
                 )
                 return t["id"], triples, None
             except Exception as e:
