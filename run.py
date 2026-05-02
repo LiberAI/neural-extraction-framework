@@ -17,7 +17,7 @@ from typing import Optional
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from fewshot import load_training_examples, sample_examples
+from fewshot import BM25Retriever, load_training_examples, sample_examples
 from nef import extract
 from ontology_index import load_all_ontologies
 from redis_index import RedisEntityLinking
@@ -45,6 +45,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=int(os.environ.get("NEF_PARALLEL", "8")),
         help="Number of concurrent extraction workers (default 8).",
+    )
+    p.add_argument(
+        "--retrieval",
+        choices=("random", "bm25"),
+        default=os.environ.get("NEF_RETRIEVAL", "bm25"),
+        help="How to pick few-shot examples: random sample or BM25 per sentence.",
     )
     return p.parse_args()
 
@@ -96,9 +102,13 @@ def main() -> int:
         ontology = ontologies[ont_id]
 
         train_file = base / "train" / f"ont_{domain}_train.jsonl"
-        examples = sample_examples(
-            load_training_examples(train_file), k=args.shots, seed=args.seed
-        )
+        train_examples = load_training_examples(train_file)
+        if args.retrieval == "bm25":
+            retriever = BM25Retriever(train_examples)
+            pick_examples = lambda sent: retriever.retrieve(sent, k=args.shots)
+        else:
+            sampled = sample_examples(train_examples, k=args.shots, seed=args.seed)
+            pick_examples = lambda sent: sampled
 
         with open(test_file) as f:
             tests = [json.loads(line) for line in f if line.strip()]
@@ -112,14 +122,14 @@ def main() -> int:
             tests = tests[: args.limit]
 
         out_path = out_dir / f"ont_{domain}_predictions.jsonl"
-        print(f"[{domain}] {len(tests)} sentences -> {out_path} (workers={args.parallel})")
+        print(f"[{domain}] {len(tests)} sentences -> {out_path} (workers={args.parallel}, retrieval={args.retrieval})")
 
         def _do(t):
             try:
                 triples = extract(
                     sentence=t["sent"],
                     ontology=ontology,
-                    examples=examples,
+                    examples=pick_examples(t["sent"]),
                     redis=redis,
                     ground=args.ground,
                 )

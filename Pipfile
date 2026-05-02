@@ -8,6 +8,7 @@ openai = ">=1.40"
 redis = ">=5.0"
 python-dotenv = ">=1.0"
 tqdm = "*"
+rank-bm25 = "*"
 
 [dev-packages]
 
