@@ -52,6 +52,12 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("NEF_RETRIEVAL", "bm25"),
         help="How to pick few-shot examples: random sample or BM25 per sentence.",
     )
+    p.add_argument(
+        "--mmr-lambda",
+        type=float,
+        default=float(os.environ.get("NEF_MMR_LAMBDA", "1.0")),
+        help="MMR diversity blend for BM25 retrieval. 1.0 = pure relevance, 0.5 = balanced.",
+    )
     return p.parse_args()
 
 
@@ -104,7 +110,7 @@ def main() -> int:
         train_file = base / "train" / f"ont_{domain}_train.jsonl"
         train_examples = load_training_examples(train_file)
         if args.retrieval == "bm25":
-            retriever = BM25Retriever(train_examples)
+            retriever = BM25Retriever(train_examples, mmr_lambda=args.mmr_lambda)
             pick_examples = lambda sent: retriever.retrieve(sent, k=args.shots)
         else:
             sampled = sample_examples(train_examples, k=args.shots, seed=args.seed)
