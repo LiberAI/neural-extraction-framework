@@ -9,13 +9,17 @@ Per sentence:
      original sentence.
 """
 
+import argparse
+import contextlib
 import json
 import os
 import re
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from llm import get_model, get_temperature, is_local_model, make_client
-from ontology_index import Ontology
+from ontology_index import Ontology, load_ontology
 from redis_index import RedisEntityLinking
 
 
@@ -396,3 +400,206 @@ def extract(
         top_n = int(os.environ.get("NEF_GROUND_CANDIDATES", "5"))
         triples = ground_triples(triples, ontology, redis, sentence, top_n=top_n)
     return triples
+
+
+def _make_redis_from_env(*, verbose: bool = True) -> RedisEntityLinking:
+    return RedisEntityLinking(
+        host=os.environ["REDIS_HOST"],
+        port=int(os.environ["REDIS_PORT"]),
+        password=os.environ.get("REDIS_PASSWORD") or None,
+        redirect_cap=int(os.environ.get("NEF_REDIRECT_CAP", "20")),
+        verbose=verbose,
+    )
+
+
+def _parse_cli(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description=(
+            "NEF: default (canonical) = one sentence, FAISS predicate retrieval + joint disambiguation. "
+            "Use --eval for Text2KGBench-style extraction from a single ontology JSON."
+        )
+    )
+    p.add_argument(
+        "--eval",
+        action="store_true",
+        help="Benchmark-style extraction: predicates from ontology JSON, entity-only disambiguation.",
+    )
+    p.add_argument(
+        "-s",
+        "--sentence",
+        required=True,
+        help="Single input sentence to process.",
+    )
+    p.add_argument(
+        "--ground",
+        action="store_true",
+        help="Ground entities via Redis (canonical: strongly recommended; eval: same as run.py).",
+    )
+    p.add_argument(
+        "--completeness",
+        action="store_true",
+        help="Optional second LLM pass for missed triples (canonical or eval).",
+    )
+    p.add_argument(
+        "--ontology-json",
+        type=str,
+        default=None,
+        help="With --eval: path to a Text2KGBench *_ontology.json file.",
+    )
+    p.add_argument(
+        "--embeddings",
+        type=str,
+        default="embeddings.npy",
+        help="Path to predicate embeddings (canonical mode).",
+    )
+    p.add_argument(
+        "--predicates",
+        type=str,
+        default="predicates.csv",
+        help="Path to predicates.csv aligned with embeddings (canonical mode).",
+    )
+    p.add_argument(
+        "--owl",
+        type=str,
+        default="dbpedia-20250806.owl.rdf",
+        help="DBpedia OWL/RDF for predicate domain/range metadata (canonical mode).",
+    )
+    p.add_argument(
+        "--gemini-api-key",
+        type=str,
+        default=None,
+        help="Gemini API key for query embeddings (or set GEMINI_API_KEY).",
+    )
+    p.add_argument(
+        "--predicate-threshold",
+        type=float,
+        default=0.5,
+        help="Cosine similarity threshold for keeping retrieved predicates (canonical).",
+    )
+    p.add_argument(
+        "--top-k-predicates",
+        type=int,
+        default=10,
+        help="Top-k predicates from FAISS (canonical).",
+    )
+    p.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Log pipeline stages (extraction, Redis, FAISS, joint disambiguation) to stderr.",
+    )
+    p.add_argument(
+        "--trace-file",
+        type=str,
+        default=None,
+        help="With --verbose: write stderr trace to this path (UTF-8).",
+    )
+    return p.parse_args(argv)
+
+
+@contextlib.contextmanager
+def _stderr_trace_ctx(args: argparse.Namespace):
+    if not args.verbose:
+        yield
+        return
+    trace_path: Optional[Path] = None
+    if args.trace_file:
+        trace_path = Path(args.trace_file)
+    if trace_path is None:
+        yield
+        return
+    trace_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(trace_path, "w", encoding="utf-8") as f:
+        with contextlib.redirect_stderr(f):
+            yield
+    print(f"[trace] verbose log written to {trace_path}", file=sys.stderr)
+
+
+def main_cli(argv: Optional[List[str]] = None) -> int:
+    args = _parse_cli(argv)
+    sentence = (args.sentence or "").strip()
+    if not sentence:
+        print("error: empty --sentence", file=sys.stderr)
+        return 2
+
+    with _stderr_trace_ctx(args):
+        if args.eval:
+            if not args.ontology_json:
+                print("error: --eval requires --ontology-json", file=sys.stderr)
+                return 2
+            ontology = load_ontology(Path(args.ontology_json))
+            redis: Optional[RedisEntityLinking] = None
+            if args.ground:
+                redis = _make_redis_from_env(verbose=args.verbose)
+            if args.verbose:
+                print(
+                    f"[VERBOSE] eval mode ontology={ontology.id!r} ground={args.ground} "
+                    f"completeness={args.completeness}",
+                    file=sys.stderr,
+                )
+            triples = extract(
+                sentence=sentence,
+                ontology=ontology,
+                examples=[],
+                redis=redis,
+                ground=args.ground,
+                completeness=args.completeness,
+            )
+            if args.verbose:
+                print(f"[VERBOSE] extract returned {len(triples)} triple(s)", file=sys.stderr)
+            out_obj: Dict[str, Any] = {"input": sentence, "triples": triples}
+            print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+            return 0
+
+        from canonical import run_canonical_sentence
+        from predicate_index import PredicateRetriever
+
+        root = Path(__file__).resolve().parent
+        emb = Path(args.embeddings)
+        pred_csv = Path(args.predicates)
+        owl = Path(args.owl)
+        if not emb.is_absolute():
+            emb = root / emb
+        if not pred_csv.is_absolute():
+            pred_csv = root / pred_csv
+        if not owl.is_absolute():
+            owl = root / owl
+
+        redis_c: Optional[RedisEntityLinking] = None
+        if args.ground:
+            redis_c = _make_redis_from_env(verbose=args.verbose)
+
+        try:
+            retriever = PredicateRetriever(
+                embeddings_path=emb,
+                predicates_path=pred_csv,
+                ontology_path=owl,
+                api_key=args.gemini_api_key,
+                verbose=args.verbose,
+            )
+        except Exception as e:
+            print(f"error: failed to load predicate index: {e}", file=sys.stderr)
+            return 2
+
+        out = run_canonical_sentence(
+            sentence=sentence,
+            retriever=retriever,
+            redis=redis_c,
+            ground=args.ground,
+            completeness=args.completeness,
+            top_k_predicates=args.top_k_predicates,
+            predicate_threshold=args.predicate_threshold,
+            ground_candidates=int(os.environ.get("NEF_GROUND_CANDIDATES", "5")),
+            verbose=args.verbose,
+        )
+        out_obj = {
+            "input": sentence,
+            "triples": out.get("triples", []),
+            "retrieval_report": out.get("retrieval_report", []),
+        }
+        print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main_cli())

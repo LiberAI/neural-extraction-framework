@@ -9,6 +9,10 @@ redis = ">=5.0"
 python-dotenv = ">=1.0"
 tqdm = "*"
 rank-bm25 = "*"
+faiss-cpu = "*"
+numpy = "*"
+google-genai = ">=1.0"
+rdflib = ">=7.0"
 
 [dev-packages]
 

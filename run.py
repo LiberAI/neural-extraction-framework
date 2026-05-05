@@ -1,9 +1,11 @@
-"""Run NEF over the Text2KGBench DBpedia-WebNLG test set.
+"""Run NEF over the Text2KGBench DBpedia-WebNLG test set (benchmark / eval mode).
 
 Usage:
-    python run.py                       # all 19 domains
-    python run.py --domain 1_university # one domain
-    python run.py --domain 1_university --limit 5 --ground
+    python run.py --eval                       # all 19 domains
+    python run.py --eval --domain 1_university # one domain
+    python run.py --eval --domain 1_university --limit 5 --ground
+
+Canonical (non-benchmark) single-sentence runs: `python nef.py -s \"...\" --ground` (see nef.py -h).
 """
 
 import argparse
@@ -28,6 +30,12 @@ DBPEDIA_SUBDIR = Path("data") / "dbpedia_webnlg"
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run NEF on Text2KGBench DBpedia-WebNLG test set.")
+    p.add_argument(
+        "--eval",
+        action="store_true",
+        required=True,
+        help="Required: run in benchmark/eval mode (Text2KGBench). For single-sentence canonical mode use nef.py without --eval.",
+    )
     p.add_argument(
         "--data",
         default=os.environ.get("TEXT2KGBENCH_PATH"),
