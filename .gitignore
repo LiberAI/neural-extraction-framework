@@ -1,3 +1,14 @@
 .env
 .DS_Store
 Text2KGBench/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Canonical predicate index artifacts (large or generated — see README)
+embeddings.npy
+predicates.csv
+predicate_labels.csv
+dbpedia-20250806.owl.rdf

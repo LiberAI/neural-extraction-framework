@@ -11,6 +11,31 @@ pipenv shell   # or: pipenv run python …
 
 Optional: copy `.env` and set variables below. `run.py` loads `.env` via `python-dotenv`; you can `export` the same vars for `nef.py`.
 
+### Canonical artifacts (large files; not committed)
+
+These paths are **gitignored**; clone the OWL once and either **generate** embeddings locally or copy in a matching `embeddings.npy` + `predicates.csv` pair from a trusted build.
+
+| Path | Role |
+|------|------|
+| `dbpedia-20250806.owl.rdf` | DBpedia ontology (labels/comments for predicates, domain/range for joint disambiguation). Place in the **repo root** (same directory as [`Emeddings.py`](Emeddings.py) / default `--owl` for `nef.py`). |
+| `predicates.csv` | One URI per line (header `predicate`), **row-aligned** with `embeddings.npy`. |
+| `embeddings.npy` | `float32` matrix `(N, 768)` from `gemini-embedding-001` (not L2-normalized until index build in runtime). |
+| `predicate_labels.csv` | Optional debug export: URI + exact embedded text (from [`Emeddings.py`](Emeddings.py)). |
+
+**Obtain the OWL:** use a current DBpedia ontology release (filename may differ — rename or symlink to `dbpedia-20250806.owl.rdf`, or pass `--owl` / set paths in `nef.py` to your file). Official material is linked from [DBpedia Ontology](https://www.dbpedia.org/resources/ontology/).
+
+**Regenerate predicate index files** (requires network + `GEMINI_API_KEY`; uses REST batch embed like the paper’s index recipe):
+
+```bash
+# OWL must exist at ./dbpedia-20250806.owl.rdf (or edit path inside Emeddings.py)
+export GEMINI_API_KEY='…'
+pipenv run python Emeddings.py
+```
+
+Writes `predicates.csv`, `predicate_labels.csv`, and `embeddings.npy` in the repo root. Then canonical `nef.py` runs with defaults.
+
+If you previously committed these files and want Git to stop tracking them: `git rm --cached embeddings.npy predicates.csv predicate_labels.csv dbpedia-20250806.owl.rdf` (keep local copies), then commit `.gitignore`.
+
 ## Environment (common)
 
 | Variable | Purpose |
@@ -40,7 +65,7 @@ Optional: copy `.env` and set variables below. `run.py` loads `.env` via `python
 ## Canonical mode (default): one sentence, full DBpedia ontology
 
 - **Input:** natural language; predicates are **phrases** (not ontology IDs).
-- **Predicates:** FAISS cosine search over [`embeddings.npy`](embeddings.npy) + [`predicates.csv`](predicates.csv), with metadata from [`dbpedia-20250806.owl.rdf`](dbpedia-20250806.owl.rdf).
+- **Predicates:** FAISS cosine search over `embeddings.npy` + `predicates.csv` (see **Canonical artifacts** above), with metadata from the OWL file (`--owl`, default `dbpedia-20250806.owl.rdf`).
 - **Disambiguation:** joint choice of predicate URI + subject/object URIs from Redis candidates.
 
 ```bash
@@ -123,4 +148,4 @@ pipenv run python run.py --help
 | [`canonical.py`](canonical.py) | Canonical-only orchestration (FAISS + joint disambiguation). |
 | [`predicate_index.py`](predicate_index.py) | Embeddings index + Gemini query embeddings. |
 | [`redis_index.py`](redis_index.py) | Redis surface → URI candidates. |
-| [`Emeddings.py`](Emeddings.py) | Reference script to regenerate predicate embeddings (optional). |
+| [`Emeddings.py`](Emeddings.py) | Batch-embeds ontology predicates via Gemini REST; writes `predicates.csv`, `predicate_labels.csv`, `embeddings.npy`. (Typo in filename is historical.) |
