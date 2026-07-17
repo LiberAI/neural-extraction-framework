@@ -13,6 +13,8 @@ faiss-cpu = "*"
 numpy = "*"
 google-genai = ">=1.0"
 rdflib = ">=7.0"
+requests = "*"
+pandas = "*"
 
 [dev-packages]
 

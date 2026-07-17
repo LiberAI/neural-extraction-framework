@@ -561,12 +561,6 @@ def _split_uri_tokens(uri: str) -> str:
     return tail.lower()
 
 
-def _award_like_literal_context(phrase_l: str, *, year_like_object: bool, is_literal_object: bool) -> bool:
-    if not (year_like_object or is_literal_object):
-        return False
-    return any(k in phrase_l for k in ("award", "awarded", "prize", "nobel", "laureate", "medal"))
-
-
 def _filter_and_rerank_predicates(
     phrase: str,
     candidates: List[Tuple[str, float]],
@@ -605,25 +599,6 @@ def _filter_and_rerank_predicates(
         # low-information relation demotion
         if any(k in label for k in ("linked to", "link", "related", "relation")):
             score -= 0.07
-
-        # phrase-specific penalties for known noisy mismatches
-        if "award" in phrase_l and "contract" in label:
-            score -= 0.12
-        if "move" in phrase_l and "linked" in label:
-            score -= 0.10
-        if year_like_object and "office" in label:
-            score -= 0.12
-
-        blob = f"{label} {_split_uri_tokens(uri)}"
-        if _award_like_literal_context(phrase_l, year_like_object=year_like_object, is_literal_object=is_literal_object):
-            if any(k in blob for k in ("award", "nobel", "laureate", "prize")):
-                score += 0.06
-            if "publication" in label and "publication" not in phrase_l:
-                score -= 0.08
-            if "discovered" in label and "discover" not in phrase_l:
-                score -= 0.06
-            if "eruption" in label and "volcan" not in phrase_l:
-                score -= 0.06
 
         scored.append((uri, score))
 
